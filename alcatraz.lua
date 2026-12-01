@@ -10,6 +10,11 @@
 -- GetInt("alcatraz.api") is 1 while the map runs. Every part's state is published when it changes:
 -- GetInt("alcatraz.open.<door id>") is 1 while it is open or opening.
 --
+-- Loose doors (d.phys): every hinged door and sliding gate a player works by hand is a dynamic body on joints, as the
+-- game's own doors - grabbed, pushed and pulled. The script only snaps them (open / close commands), holds a row's
+-- doors while its locking bar is down, and publishes whether they stand open. The Keys & Locks mod holds the ones
+-- tagged lock=<path>.
+--
 -- Locks: the map has none of its own. Key doors and locked boxes carry a node path (d.lock, c.lock: facility.zone.
 -- subzone.room); the nodes are declared to the Keys & Locks mod (locks.node.*), which makes the keys as Inventory
 -- items and shows the "Locked" notice. Without that mod (or the Inventory) every lock is open. Commands
@@ -33,9 +38,32 @@ local function pose(d)
 	return Transform(VecAdd(d.home.pos, VecScale(d.move, f)), d.home.rot)
 end
 
+local physList = {}
+
+local function physMoved(d)
+	local t = GetBodyTransform(d.body)
+	if VecLength(VecSub(t.pos, d.home.pos)) > 0.12 then return true end
+	return VecDot(TransformToParentVec(t, Vec(0, 0, 1)), TransformToParentVec(d.home, Vec(0, 0, 1))) < 0.985
+end
+
+local function physRest(d, t)
+	SetBodyTransform(d.body, t)
+	SetBodyVelocity(d.body, Vec(0, 0, 0))
+	SetBodyAngularVelocity(d.body, Vec(0, 0, 0))
+end
+
 local function setDoor(d, open, quiet)
 	local t = open and 1 or 0
 	if d.locked and open then return false end
+	if d.phys then                                         -- a loose door: a command can only snap it
+		if not open then
+			physRest(d, d.home)
+		elseif d.kind == "slide" then
+			physRest(d, Transform(VecAdd(d.home.pos, d.move), d.home.rot))
+		end
+		SetBodyActive(d.body, true)
+		return true
+	end
 	if d.target == t then return false end
 	d.target = t
 	SetInt("alcatraz.open." .. d.id, t)
@@ -120,6 +148,11 @@ for k, v in pairs(PD.flags or {}) do flags[k] = v end
 
 local function setLocked(g, locked)
 	for _, d in ipairs(groups[g] or {}) do
+		if d.phys then                                      -- (the bar down: shut and held; up: loose again)
+			if locked then physRest(d, d.home) end
+			SetBodyDynamic(d.body, not locked)
+			if not locked then SetBodyActive(d.body, true) end
+		end
 		d.locked = locked
 		if locked then
 			d.locked = false
@@ -132,6 +165,39 @@ end
 local function groupLocked(g)
 	local d = (groups[g] or {})[1]
 	return d and d.locked
+end
+
+-- What a control says under the E (the user, 2026-12-01: "I dunno if I toggled something on or off"): its name and
+-- its state NOW. Kept current by server.tick (twice a second, only the labels that changed).
+local function controlLabel(c)
+	local k, l = c.kind, c.label
+	if not l or l == "" then
+		l = ({row_all = "Lever: all cells of this row", row_one = "Lever: the selected cell"})[k] or "Use"
+	end
+	local function st(on, a, b) return l .. " - " .. (on and a or b) end
+	if k == "lights" then return st(lightOn[c.group], "ON", "OFF")
+	elseif k == "row_all" then return st(groupOpen(c.group), "OPEN", "CLOSED")
+	elseif k == "row_one" then
+		local d = (groups[c.group] or {})[sel[c.group] or 1]
+		return st(d and d.target == 1, "OPEN", "CLOSED")
+	elseif k == "row_select" then return selLabel(c)
+	elseif k == "door" then
+		local d = doorId[c.door]
+		return st(d and d.target == 1, "OPEN", "CLOSED")
+	elseif k == "group" then return st(groupOpen(c.group), "OPEN", "CLOSED")
+	elseif k == "lockrow" or k == "lock" then return st(groupLocked(c.group), "LOCKED", "UNLOCKED")
+	elseif k == "enable" then return st(flags[c.flag], "ON", "OFF")
+	elseif k == "water" and not c.flush then return st(water[c.id] ~= nil, "RUNNING", "OFF")
+	elseif k == "sound" and c.loop then return st(loops[c.id], "ON", "OFF")
+	end
+	return l
+end
+
+-- Metal: what the Inventory publishes (inventory.metal.<player>, when it does); else a tool in the hand.
+local function carriesMetal(p)
+	if HasKey("inventory.metal." .. p) then return GetInt("inventory.metal." .. p) > 0 end
+	local tool = GetPlayerTool(p)
+	return tool ~= nil and tool ~= "" and tool ~= "none"
 end
 
 local function press(c, p)
@@ -155,7 +221,6 @@ local function press(c, p)
 	elseif c.kind == "row_select" then
 		local n = #(groups[c.group] or {})
 		sel[c.group] = ((sel[c.group] or 1) % math.max(1, n)) + 1
-		SetTag(c.body, "interact", selLabel(c))
 		ClientCall(0, "client.psound", "click", x[1], x[2], x[3])
 	elseif c.kind == "row_one" then
 		local d = (groups[c.group] or {})[sel[c.group] or 1]
@@ -168,7 +233,7 @@ local function press(c, p)
 		local d = doorId[c.door]
 		if d then
 			setDoor(d, d.target == 0)
-			if d.group == "sally.shield" and d.target == 1 then shieldT[d.id] = 6 end
+			if d.group == "sally.shield" and d.target == 1 then shieldT[d.id] = 20 end
 		end
 		ClientCall(0, "client.psound", "click", x[1], x[2], x[3])
 	elseif c.kind == "group" then
@@ -214,6 +279,9 @@ local function useDoor(d, p)
 		-- (the keyhole is covered: the armory must slide the shield off it first)
 		local x = d.home.pos
 		ClientCall(0, "client.psound", "click", x[1], x[2], x[3])
+		if p and p ~= 0 then                               -- (told through the Keys & Locks mod, when it runs)
+			SetString("locks.note." .. p, "The keyhole is covered: slide the lock shield from the Armory or the Control Center")
+		end
 	elseif mayOpen(p, d.lock) then
 		setDoor(d, d.target == 0)
 	end
@@ -251,7 +319,12 @@ function server.init()
 			if d.pivot then d.pivot = v3(d.pivot) end
 			byBody[b] = d
 			doorId[d.id] = d
-			if d.interact then SetTag(b, "interact", d.label or "Door") end
+			if d.phys then
+				physList[#physList + 1] = d
+				SetDescription(b, d.label or "Door")
+			elseif d.interact then
+				SetTag(b, "interact", d.label or "Door")
+			end
 		end
 	end
 	for _, d in ipairs(PD.doors) do                        -- (in the data's order: a row runs south to north)
@@ -269,11 +342,10 @@ function server.init()
 		end
 	end
 	for _, c in pairs(ctlId) do
-		local label = c.label
-		if c.kind == "row_all" then label = "Lever: all cells of this row"
-		elseif c.kind == "row_one" then label = "Lever: the selected cell"
-		elseif c.kind == "row_select" then label = selLabel(c) end
-		SetTag(c.body, "interact", label or "Use")
+		local label = controlLabel(c)
+		c.shown = label
+		if c.inert then ctlBody[c.body] = nil end              -- (an object only: no E, no look-at press)
+		if not c.inert then SetTag(c.body, "interact", label or "Use") end
 	end
 	for _, l in ipairs(FindLights("plight", true)) do
 		local g = PD.lightgroups[tonumber(GetTagValue(l, "plight"))]
@@ -315,8 +387,49 @@ function server.tick(dt)
 			local b = looked(p)
 			if ctlBody[b] then
 				press(ctlBody[b], p)
-			elseif byBody[b] and byBody[b].interact then
+			elseif byBody[b] and byBody[b].interact and not byBody[b].phys then
 				useDoor(byBody[b], p)
+			end
+		end
+	end
+	labelT = (labelT or 0) - dt
+	if labelT <= 0 then
+		labelT = 0.5
+		for _, c in pairs(ctlId) do
+			if not c.inert then
+				local label = controlLabel(c)
+				if label ~= c.shown then
+					c.shown = label
+					SetTag(c.body, "interact", label)
+				end
+			end
+		end
+		-- the metal detectors (the user: "When I have metal in my inventory, it should go off"): a player within a
+		-- step of a detector's frame who carries metal sets its buzzer off (again after 3 s)
+		detT = detT or {}
+		for _, c in pairs(ctlId) do
+			if string.find(c.id, "detector", 1, true) then
+				local x = c.at and v3(c.at) or GetBodyTransform(c.body).pos
+				for _, p in ipairs(GetAllPlayers()) do
+					local q = GetPlayerTransform(p).pos
+					local key = c.id .. p
+					if (detT[key] or 0) < GetTime() and math.abs(q[2] - x[2]) < 2.4
+							and (q[1] - x[1]) ^ 2 + (q[3] - x[3]) ^ 2 < 1.3 ^ 2 and carriesMetal(p) then
+						detT[key] = GetTime() + 3
+						ClientCall(0, "client.pnamed", c.snd or "buzzer", x[1], x[2], x[3], 30)
+					end
+				end
+			end
+		end
+	end
+	physT = (physT or 0) - dt
+	if physT <= 0 then                                     -- loose doors: is it open? (published on a change only)
+		physT = 0.5
+		for _, d in ipairs(physList) do
+			local o = physMoved(d) and 1 or 0
+			if o ~= d.target then
+				d.target = o
+				SetInt("alcatraz.open." .. d.id, o)
 			end
 		end
 	end
