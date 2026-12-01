@@ -1,0 +1,6 @@
+name = Alcatraz
+author = AgeOfAlgorithms and Claude
+description = The main cellhouse of the Alcatraz Federal Penitentiary as it stood about 1962, built from the Bureau of Prisons' plans at about half its real length so it plays well: cell blocks A to D on three tiers, Broadway, Times Square, the administration wing with its sally port, the dining hall and kitchen, the hospital, the shower room, the old Citadel, the yard, the lighthouse. The levers, gates, switches, taps and alarms work. For multiplayer. With Keys & Locks and the McPuppet Inventory System the doors need keys.
+tags = Map
+version = 2
+preview = preview_td.jpg
