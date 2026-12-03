@@ -1261,7 +1261,7 @@ PD = {
 	shower_heads = 12,
 	citadel = {casemates = 3, cells = 3},
 	yard = {rect = {39.3, 82, 36.8, 60}, guard_boxes = 2, handball_courts = 1, diamond = 10, gun_cage_link = true},
-	exterior = {voxels_grid = 159367, voxels_models = 218838},
+	exterior = {voxels_grid = 159367, voxels_models = 219990},
 	keys = {
 		{id = "lock_key_alcatraz", path = "alcatraz", name = "Alcatraz", level = 0},
 		{id = "lock_key_alcatraz_cellhouse", path = "alcatraz.cellhouse", name = "Cellhouse", level = 1},
