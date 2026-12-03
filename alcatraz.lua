@@ -341,11 +341,17 @@ function server.init()
 			ctlId[c.id] = c
 		end
 	end
+	SetString("alcatraz.detectors", "")
 	for _, c in pairs(ctlId) do
 		local label = controlLabel(c)
 		c.shown = label
 		if c.inert then ctlBody[c.body] = nil end              -- (an object only: no E, no look-at press)
 		if not c.inert then SetTag(c.body, "interact", label or "Use") end
+		if c.detector then                                     -- (for tests: which frames, where)
+			SetTag(c.body, "pdetector", c.id)
+			local x = c.at and v3(c.at) or GetBodyTransform(c.body).pos
+			SetString("alcatraz.detectors", GetString("alcatraz.detectors") .. string.format("%s %.2f %.2f %.2f;", c.id, x[1], x[2], x[3]))
+		end
 	end
 	for _, l in ipairs(FindLights("plight", true)) do
 		local g = PD.lightgroups[tonumber(GetTagValue(l, "plight"))]
@@ -404,21 +410,40 @@ function server.tick(dt)
 				end
 			end
 		end
-		-- the metal detectors (the user: "When I have metal in my inventory, it should go off"): a player within a
-		-- step of a detector's frame who carries metal sets its buzzer off (again after 3 s)
-		detT = detT or {}
+	end
+	-- the metal detectors (the user: "When I have metal in my inventory, it should go off"): a player within a
+	-- step of a detector's frame who carries metal sets it off: its alarm, a red lamp, a line for that player
+	-- (again after 3 s). Two speeds (the user: check fast only while someone is crossing): twice a second, which
+	-- players are within 8 m of which frame (a runner covers 3.5 m in that time); ten times a second, only those
+	-- pairs - walking through a frame takes about 0.4 s, and one 0.5 s look let people slip between two looks.
+	detFar = (detFar or 0) - dt
+	if detFar <= 0 then
+		detFar = 0.5
+		detNear = {}
 		for _, c in pairs(ctlId) do
-			if string.find(c.id, "detector", 1, true) then
+			if c.detector then                                     -- (every frame: cell house, hall, yard, basement)
 				local x = c.at and v3(c.at) or GetBodyTransform(c.body).pos
 				for _, p in ipairs(GetAllPlayers()) do
 					local q = GetPlayerTransform(p).pos
-					local key = c.id .. p
-					if (detT[key] or 0) < GetTime() and math.abs(q[2] - x[2]) < 2.4
-							and (q[1] - x[1]) ^ 2 + (q[3] - x[3]) ^ 2 < 1.3 ^ 2 and carriesMetal(p) then
-						detT[key] = GetTime() + 3
-						ClientCall(0, "client.pnamed", c.snd or "buzzer", x[1], x[2], x[3], 30)
-					end
+					if VecLength(VecSub(q, x)) < 8 then detNear[#detNear + 1] = {c = c, x = x, p = p} end
 				end
+			end
+		end
+	end
+	detLook = (detLook or 0) - dt
+	if detLook <= 0 and detNear and #detNear > 0 then
+		detLook = 0.1
+		detT = detT or {}
+		for _, n in ipairs(detNear) do
+			local c, x, p = n.c, n.x, n.p
+			local q = GetPlayerTransform(p).pos
+			local key = c.id .. p
+			if (detT[key] or 0) < GetTime() and GetPlayerHealth(p) > 0 and q[2] > x[2] - 2.4 and q[2] < x[2] + 0.6
+					and (q[1] - x[1]) ^ 2 + (q[3] - x[3]) ^ 2 < 1.3 ^ 2 and carriesMetal(p) then
+				detT[key] = GetTime() + 3
+				SetInt("alcatraz.detected." .. c.id, GetInt("alcatraz.detected." .. c.id) + 1)   -- (tests read it)
+				ClientCall(0, "client.pdetect", c.snd or "detector", x[1], x[2], x[3])
+				ClientCall(p, "client.pnote", "Metal detector: you carry metal")
 			end
 		end
 	end
@@ -467,6 +492,7 @@ end
 
 -------------------------------------------------------------------------------------------------- client
 local snd, named, cwater, cloops, cgas = nil, {}, {}, {}, {}
+local cdetect, cnote = {}, nil
 
 function client.init()
 	AlcatrazNodes()
@@ -487,7 +513,7 @@ function client.psound(kind, x, y, z)
 end
 
 -- named sounds: a file of the map (MOD/snd/<name>.ogg) when it ships one, else a sound of the game
-local GAME_SND = {siren = "alarm3-loop.ogg", bell = "elevator-chime.ogg", buzzer = "error.ogg", alarm = "alarm1.ogg",
+local GAME_SND = {siren = "alarm3-loop.ogg", bell = "elevator-chime.ogg", buzzer = "error.ogg", detector = "error.ogg", alarm = "alarm1.ogg",
 	phone = "elevator-chime.ogg", projector = "light/machine0.ogg", radio = "light/computer0.ogg", whistle = "tools/steroid.ogg", flush = "liquid-m0.ogg", clock = "clickup.ogg"}
 
 local function namedFile(name)
@@ -510,6 +536,30 @@ function client.pnamed(name, x, y, z, range)
 	named[name] = named[name] or LoadSound(namedFile(name))
 	local at, vol = heard(Vec(x, y, z), range)
 	if vol > 0.02 then PlaySound(named[name], at, vol, false) end
+end
+
+-- a metal detector going off: its alarm (MOD/snd/detector.ogg: six pulses, tools/make_sounds.py) and a red lamp on
+-- the frame for 1.5 s
+function client.pdetect(name, x, y, z)
+	named[name] = named[name] or LoadSound(namedFile(name))
+	cdetect[#cdetect + 1] = {name = name, pos = Vec(x, y, z), t = 0, n = 0}
+end
+
+-- a line for this player for a few seconds (the detector's "you carry metal")
+function client.pnote(text)
+	cnote = {text = text, t = 3.0}
+end
+
+function client.draw()
+	if cnote and cnote.t > 0 then
+		UiPush()
+			UiAlign("center middle")
+			UiTranslate(UiCenter(), UiHeight() * 0.7)
+			UiFont("bold.ttf", 28)
+			UiColor(1, 0.35, 0.3, math.min(1, cnote.t))
+			UiText(cnote.text)
+		UiPop()
+	end
 end
 
 function client.ploop(id, on, name, x, y, z, range)
@@ -535,6 +585,18 @@ end
 
 function client.tick(dt)
 	local cam = GetCameraTransform().pos
+	if cnote then cnote.t = cnote.t - dt end
+	for i = #cdetect, 1, -1 do
+		local d = cdetect[i]
+		if d.n < 1 then
+			d.n = d.n + 1
+			local at, vol = heard(d.pos, 30)
+			if vol > 0.02 then PlaySound(named[d.name], at, vol, false) end
+		end
+		if math.floor(d.t * 6) % 2 == 0 then PointLight(VecAdd(d.pos, Vec(0, 0.9, 0)), 1, 0.05, 0.02, 2.5) end
+		d.t = d.t + dt
+		if d.t > 1.5 then table.remove(cdetect, i) end
+	end
 	for id, l in pairs(cloops) do
 		local at, vol = heard(l.pos, l.range)
 		if vol > 0.02 then PlayLoop(l.h, at, vol, false) end
