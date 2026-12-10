@@ -1,7 +1,7 @@
 #version 2
 -- Alcatraz: the map's own machinery. Every moving part (cell doors, gates, plate doors) is a static body the server
 -- moves only while it travels; every control (lever, selector, switch, button) is a small static body tagged
--- interact. What exists comes from prison_data.lua (written by tools/make_level.py): PD.doors, PD.controls,
+-- plabel (its E prompt is the map's own, by the crosshair ray). What exists comes from prison_data.lua (written by tools/make_level.py): PD.doors, PD.controls,
 -- PD.lightgroups, PD.rows.
 --
 -- For other mods and game modes (host registry): SetString("alcatraz.cmd", "<verb> <arg> [<arg2>]") runs a command on
@@ -25,8 +25,45 @@ local function v3(t) return Vec(t[1], t[2], t[3]) end
 
 local function smooth(t) return t * t * (3 - 2 * t) end
 
+-- What a player points at: the ray of the crosshair - from the CAMERA along its view (in third person the camera
+-- stands behind and beside the head: a ray from the eye ran parallel to the crosshair and hit the box door while the
+-- player pointed at a lever, the user's screenshots 2026-12-08), within reach (2.2 m) of the eye. A small margin (the
+-- user, 2026-12-10: crosshair-only was too tight, "loosen it up just a little bit"): when the crosshair's own ray finds
+-- nothing to use, rays through two rings round its spot (7 and 15 cm there) take the first part with a label.
+-- -> a body tagged plabel (a door, gate, switch or lever of the map) or 0
+local MARGIN = {0.07, 0.15}
+local function usable(b) return b ~= 0 and HasTag(b, "plabel") end
+local function aimedBody(p)
+	local t = GetPlayerCameraTransform(p)
+	local dir = TransformToParentVec(t, Vec(0, 0, -1))
+	local eye = GetPlayerEyeTransform(p).pos
+	local ahead = math.max(0, VecDot(VecSub(eye, t.pos), dir))       -- (the eye's depth along the view: 0 in first person)
+	local function cast(d)
+		QueryRejectPlayer(p)
+		local hit, dist, n, shape = QueryRaycast(t.pos, d, ahead + 2.2)
+		if not hit then return 0, nil end
+		local b = GetShapeBody(shape)
+		if VecLength(VecSub(VecAdd(t.pos, VecScale(d, dist)), eye)) > 2.6 then return 0, dist end
+		return b, dist
+	end
+	local b, dist = cast(dir)
+	if usable(b) then return b end
+	local far = dist or (ahead + 2.2)
+	local right = TransformToParentVec(t, Vec(1, 0, 0))
+	local up = TransformToParentVec(t, Vec(0, 1, 0))
+	for _, m in ipairs(MARGIN) do
+		for k = 0, 7 do
+			local a = k * math.pi / 4
+			local off = VecAdd(VecScale(right, math.cos(a) * m), VecScale(up, math.sin(a) * m))
+			local c = cast(VecNormalize(VecAdd(VecScale(dir, far), off)))
+			if usable(c) then return c end
+		end
+	end
+	return 0
+end
+
 -------------------------------------------------------------------------------------------------- server
-local doors, groups, byBody, ctlBody, ctlId, doorId, lights, lightOn, active, sel
+local doors, groups, byBody, ctlBody, ctlId, doorId, lights, lightOn, active, sel, dets
 
 local function pose(d)
 	local f = smooth(d.f)
@@ -128,12 +165,38 @@ local function mayOpen(p, path)
 	return false
 end
 
+-- A picked lock stays open for everybody until somebody locks it again (the user: "a picked lock should be lockable
+-- again if desired"): holding E on the closed door or the box does it. Tapping E still opens / works it.
+local HOLD_LOCK = 0.7
+local holding = {}                                         -- player -> {b, t, what}
+
+local function pickedLock(path)
+	return path ~= nil and GetInt("locks.api") > 0 and not GetBool("locks.free")
+		and GetBool("locks.picked." .. string.gsub(path, "%.", "_"))
+end
+
+local function relock(p, path)
+	SetBool("locks.picked." .. string.gsub(path, "%.", "_"), false)
+	SetString("locks.lock." .. p, path)                    -- (the Keys & Locks mod says "Locked"; 1.2+)
+end
+
 function AlcatrazNodes()                                   -- (every machine: server.init and client.init)
 	for _, k in ipairs(PD.keys or {}) do
 		local id = string.gsub(k.path, "%.", "_")
 		SetString("locks.node." .. id .. ".path", k.path)
 		SetString("locks.node." .. id .. ".name", k.name)
 		if k.pick == false then SetString("locks.node." .. id .. ".pickable", "0") end    -- (vaults, the shielded lock)
+	end
+	-- the key boards as containers of the Storage mod (the user, 2026-12-08: "make it into a keywall furniture where keys
+	-- are stored as inventory items"): a box on the wall, its keys the start items. Without the Storage mod nothing
+	-- reads these keys and the keys hang on the board as pickups (server.tick takes them down when the mod runs)
+	for n, kb in ipairs(PD.keyboards or {}) do
+		local k = "storage.box.alcatraz_kb" .. n
+		SetString(k .. ".pos", kb.pos)
+		SetString(k .. ".size", kb.size)
+		SetInt(k .. ".slots", kb.slots)
+		SetString(k .. ".name", kb.name)
+		SetString(k .. ".items", kb.items)
 	end
 end
 
@@ -206,6 +269,11 @@ local function press(c, p)
 	if not nudged[c] then                                  -- the handle dips for a moment
 		nudged[c] = {t = 0.25, home = GetBodyTransform(c.body)}
 		SetBodyTransform(c.body, Transform(VecAdd(nudged[c].home.pos, Vec(0, -0.05, 0)), nudged[c].home.rot))
+	end
+	local box = c.box and doorId[c.box]
+	if box and box.target == 0 then                        -- (its box is shut: the levers can't be reached)
+		ClientCall(0, "client.psound", "click", x[1], x[2], x[3])
+		return
 	end
 	if not mayOpen(p, c.lock) then                         -- (a locked box: the Keys & Locks mod says so)
 		ClientCall(0, "client.psound", "click", x[1], x[2], x[3])
@@ -305,6 +373,9 @@ local function command(s)
 			press(ctlId[a], 0)
 		elseif verb == "use" and tonumber(a) and b then
 			if ctlId[b] then press(ctlId[b], tonumber(a)) elseif doorId[b] then useDoor(doorId[b], tonumber(a)) end
+		elseif verb == "relock" and tonumber(a) and b then                -- (the hold of E on a picked lock)
+			local x = ctlId[b] or doorId[b]
+			if x and pickedLock(x.lock) then relock(tonumber(a), x.lock) end
 		end
 	end
 end
@@ -318,12 +389,13 @@ function server.init()
 			if d.move then d.move = v3(d.move) end
 			if d.pivot then d.pivot = v3(d.pivot) end
 			byBody[b] = d
+			SetTag(b, "pid", d.id)                         -- (its id, for tests and other mods)
 			doorId[d.id] = d
 			if d.phys then
 				physList[#physList + 1] = d
 				SetDescription(b, d.label or "Door")
 			elseif d.interact then
-				SetTag(b, "interact", d.label or "Door")
+				SetTag(b, "plabel", d.label or "Door")
 			end
 		end
 	end
@@ -338,19 +410,24 @@ function server.init()
 		if c then
 			c.body = b
 			ctlBody[b] = c
+			SetTag(b, "pid", c.id)
 			ctlId[c.id] = c
 		end
 	end
-	SetString("alcatraz.detectors", "")
 	for _, c in pairs(ctlId) do
 		local label = controlLabel(c)
 		c.shown = label
 		if c.inert then ctlBody[c.body] = nil end              -- (an object only: no E, no look-at press)
-		if not c.inert then SetTag(c.body, "interact", label or "Use") end
-		if c.detector then                                     -- (for tests: which frames, where)
-			SetTag(c.body, "pdetector", c.id)
-			local x = c.at and v3(c.at) or GetBodyTransform(c.body).pos
-			SetString("alcatraz.detectors", GetString("alcatraz.detectors") .. string.format("%s %.2f %.2f %.2f;", c.id, x[1], x[2], x[3]))
+		if not c.inert then SetTag(c.body, "plabel", label or "Use") end
+	end
+	-- the metal detector frames: a point each (the frame's middle), no body of their own (the user, 2026-12-08: the red
+	-- test buttons did nothing - removed); alcatraz.detectors lists them for tests: "<id> x y z;"
+	dets = {}
+	SetString("alcatraz.detectors", "")
+	for _, c in ipairs(PD.controls) do
+		if c.detector and c.at then
+			dets[#dets + 1] = {id = c.id, x = v3(c.at), snd = c.snd}
+			SetString("alcatraz.detectors", GetString("alcatraz.detectors") .. string.format("%s %.2f %.2f %.2f;", c.id, c.at[1], c.at[2], c.at[3]))
 		end
 	end
 	for _, l in ipairs(FindLights("plight", true)) do
@@ -368,45 +445,80 @@ function server.init()
 end
 
 local function looked(p)
-	-- the engine's interact target first; a small static shape is sometimes missed, so also what the player looks at
-	local b = GetPlayerInteractBody(p)
-	if b ~= 0 and (ctlBody[b] or byBody[b]) then return b end
-	local t = GetPlayerCameraTransform(p)
-	local dir = TransformToParentVec(t, Vec(0, 0, -1))
-	local eye = GetPlayerEyeTransform(p).pos
-	local hit, dist, n, shape = QueryRaycast(eye, dir, 2.2, 0.08)
-	if hit then
-		b = GetShapeBody(shape)
-		if ctlBody[b] or byBody[b] then return b end
-	end
+	-- only what the crosshair is on (the user, 2026-12-10: the game's own interaction took doors the cursor was not
+	-- even near; "make all keys and locks interactions tighter"): the camera ray, no engine target
+	local b = aimedBody(p)
+	if ctlBody[b] or byBody[b] then return b end
 	return 0
 end
 
+local keysDown = false
+
 function server.tick(dt)
+	if not keysDown and GetTime() > 2 then                -- (the Storage mod has had time to start)
+		keysDown = true
+		if GetInt("storage.api") > 0 then                  -- the keys are in the boards: the hanging ones go
+			for _, b in ipairs(FindBodies("kb", true)) do Delete(b) end
+		end
+	end
 	local cmd = GetString("alcatraz.cmd")
 	if cmd ~= "" then
 		SetString("alcatraz.cmd", "")
 		command(cmd)
 	end
 	for _, p in ipairs(GetAllPlayers()) do
-		if InputPressed("interact", p) and GetPlayerHealth(p) > 0 then
+		local h = holding[p]
+		if h then                                          -- E held on a picked lock: a tap works it, a hold locks it
+			local alive = GetPlayerHealth(p) > 0
+			if not alive or looked(p) ~= h.b then
+				holding[p] = nil
+			elseif not InputDown("interact", p) then
+				holding[p] = nil
+				if h.c then press(h.c, p) else useDoor(h.d, p) end
+			else
+				h.t = h.t + dt
+				if h.t >= HOLD_LOCK then
+					holding[p] = nil
+					relock(p, h.c and h.c.lock or h.d.lock)
+					local x = GetBodyTransform(h.b).pos
+					ClientCall(0, "client.psound", "click", x[1], x[2], x[3])
+				end
+			end
+		elseif InputPressed("interact", p) and GetPlayerHealth(p) > 0 then
 			local b = looked(p)
-			if ctlBody[b] then
-				press(ctlBody[b], p)
-			elseif byBody[b] and byBody[b].interact and not byBody[b].phys then
-				useDoor(byBody[b], p)
+			local c, d = ctlBody[b], byBody[b]
+			if d and not (d.interact and not d.phys) then d = nil end
+			if c and pickedLock(c.lock) then
+				holding[p] = {b = b, t = 0, c = c}
+			elseif not c and d and d.target == 0 and not d.moving and pickedLock(d.lock) then
+				holding[p] = {b = b, t = 0, d = d}
+			elseif c then
+				press(c, p)
+			elseif d then
+				useDoor(d, p)
 			end
 		end
 	end
 	labelT = (labelT or 0) - dt
 	if labelT <= 0 then
 		labelT = 0.5
+		for _, d in pairs(doorId) do                       -- (a picked door says how to lock it again)
+			if d.lock and d.interact and not d.phys then
+				local label = d.label or "Door"
+				if d.target == 0 and pickedLock(d.lock) then label = label .. " (picked: hold E to lock)" end
+				if label ~= d.shown then
+					d.shown = label
+					SetTag(d.body, "plabel", label)
+				end
+			end
+		end
 		for _, c in pairs(ctlId) do
 			if not c.inert then
 				local label = controlLabel(c)
+				if pickedLock(c.lock) then label = label .. " (picked: hold E to lock)" end
 				if label ~= c.shown then
 					c.shown = label
-					SetTag(c.body, "interact", label)
+					SetTag(c.body, "plabel", label)
 				end
 			end
 		end
@@ -420,13 +532,11 @@ function server.tick(dt)
 	if detFar <= 0 then
 		detFar = 0.5
 		detNear = {}
-		for _, c in pairs(ctlId) do
-			if c.detector then                                     -- (every frame: cell house, hall, yard, basement)
-				local x = c.at and v3(c.at) or GetBodyTransform(c.body).pos
-				for _, p in ipairs(GetAllPlayers()) do
-					local q = GetPlayerTransform(p).pos
-					if VecLength(VecSub(q, x)) < 8 then detNear[#detNear + 1] = {c = c, x = x, p = p} end
-				end
+		for _, c in ipairs(dets or {}) do                      -- (every frame: cell house, hall, yard, basement)
+			local x = c.x
+			for _, p in ipairs(GetAllPlayers()) do
+				local q = GetPlayerTransform(p).pos
+				if VecLength(VecSub(q, x)) < 8 then detNear[#detNear + 1] = {c = c, x = x, p = p} end
 			end
 		end
 	end
@@ -550,7 +660,44 @@ function client.pnote(text)
 	cnote = {text = text, t = 3.0}
 end
 
+-- The E hint for every door, gate, switch and lever of the map (tag plabel, not the game's "interact": the game's prompt
+-- took doors the cursor was not even near, 2026-12-10; the lever boxes' 5 cm pieces get none from it anyway): the same
+-- look-at ray as the server's looked(), the body's label.
+local function fineLook()
+	local p = GetLocalPlayer()
+	if not p or GetPlayerHealth(p) <= 0 then return nil end
+	local b = aimedBody(p)
+	if b == 0 then return nil end
+	local label = GetTagValue(b, "plabel")
+	return label ~= "" and label or nil
+end
+
+local hintShown = ""
 function client.draw()
+	local label = fineLook()
+	if (label or "") ~= hintShown then                     -- (what it shows, for tests: written on a change only)
+		hintShown = label or ""
+		SetString("alcatraz.hint", hintShown)
+	end
+	if label then
+		UiPush()
+			UiTranslate(UiCenter(), UiMiddle() + 70)
+			UiAlign("center middle")
+			UiFont("bold.ttf", 24)
+			local w = UiGetTextSize(label)
+			UiColor(0, 0, 0, 0.5)
+			UiRect(w + 74, 40)
+			UiTranslate(-(w + 74) / 2 + 22, 0)
+			UiColor(1, 1, 1, 0.95)
+			UiRect(28, 28)
+			UiColor(0, 0, 0, 1)
+			UiText("E")
+			UiTranslate(22, 0)
+			UiAlign("left middle")
+			UiColor(1, 1, 1, 1)
+			UiText(label)
+		UiPop()
+	end
 	if cnote and cnote.t > 0 then
 		UiPush()
 			UiAlign("center middle")
