@@ -38,13 +38,17 @@ local function aimedBody(p)
 	local dir = TransformToParentVec(t, Vec(0, 0, -1))
 	local eye = GetPlayerEyeTransform(p).pos
 	local ahead = math.max(0, VecDot(VecSub(eye, t.pos), dir))       -- (the eye's depth along the view: 0 in first person)
-	local function cast(d)
+	local function cast(d, m)
 		QueryRejectPlayer(p)
 		local hit, dist, n, shape = QueryRaycast(t.pos, d, ahead + 2.2)
 		if not hit then return 0, nil end
-		local b = GetShapeBody(shape)
-		if VecLength(VecSub(VecAdd(t.pos, VecScale(d, dist)), eye)) > 2.6 then return 0, dist end
-		return b, dist
+		local at = VecAdd(t.pos, VecScale(d, dist))
+		if VecLength(VecSub(at, eye)) > 2.6 then return 0, dist end
+		if m then                                  -- a ring ray counts only within m (+3 cm) of the crosshair's line where
+			local v = VecSub(at, t.pos)            -- it hit (a near first hit spread the rings wide: a door 0.5 m off the
+			if VecLength(VecSub(v, VecScale(dir, VecDot(v, dir)))) > m + 0.03 then return 0, dist end   -- crosshair answered, keys test 2026-12-10)
+		end
+		return GetShapeBody(shape), dist
 	end
 	local b, dist = cast(dir)
 	if usable(b) then return b end
@@ -55,7 +59,7 @@ local function aimedBody(p)
 		for k = 0, 7 do
 			local a = k * math.pi / 4
 			local off = VecAdd(VecScale(right, math.cos(a) * m), VecScale(up, math.sin(a) * m))
-			local c = cast(VecNormalize(VecAdd(VecScale(dir, far), off)))
+			local c = cast(VecNormalize(VecAdd(VecScale(dir, far), off)), m)
 			if usable(c) then return c end
 		end
 	end
